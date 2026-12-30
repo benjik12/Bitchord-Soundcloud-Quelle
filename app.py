@@ -1,5 +1,5 @@
 # Privates BitChord-Addon: SoundCloud + optional YT Music + Download über yt-dlp
-import json, os, re, shutil, subprocess, tempfile, threading, time, unicodedata
+import json, os, re, shutil, subprocess, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
@@ -285,7 +285,6 @@ def handle_json(path):
             sc_list = [sc_track(t, dl=dl) for t in raw if is_full_stream(t) and (not dl or is_free_dl(t))]
         yt_list = [] if dl else ytm_search(q, dl=dl, limit=15)
 
-        # grob abwechselnd mischen, damit beide Quellen oben auftauchen
         mixed = []
         for i in range(max(len(sc_list), len(yt_list))):
             if i < len(sc_list):

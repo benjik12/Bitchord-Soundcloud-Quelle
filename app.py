@@ -54,6 +54,19 @@ def usable(t):
             if not x.get("snipped") and x["format"]["protocol"] in ("progressive", "hls")]
 
 
+def info(t):
+    """Datum, Plays, Likes und Kommentare als kurzer Text fürs Album-Feld."""
+    date = (t.get("release_date") or t.get("display_date") or t.get("created_at") or "")[:10]
+    parts = ["SoundCloud"]
+    if date:
+        parts.append(".".join(reversed(date.split("-"))))
+    for field, label in (("playback_count", "Plays"), ("likes_count", "Likes"),
+                         ("comment_count", "Kommentare")):
+        if t.get(field) is not None:
+            parts.append(f"{t[field]:,} {label}".replace(",", "."))
+    return " · ".join(parts)
+
+
 def to_track(t):
     art = t.get("artwork_url")
     return {
@@ -61,7 +74,7 @@ def to_track(t):
         "title": t["title"],
         "artist": (t.get("publisher_metadata") or {}).get("artist")
                   or (t.get("user") or {}).get("username", "Unbekannt"),
-        "album": "SoundCloud",
+        "album": info(t),
         "duration": round(t["duration"] / 1000),
         "artworkURL": art.replace("-large", "-t500x500") if art else None,
         "format": "mp3",

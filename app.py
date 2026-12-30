@@ -70,10 +70,12 @@ def info(t):
     return " · ".join(parts)
 
 
-def to_track(t):
+def to_track(t, dl=False):
     art = t.get("artwork_url")
+    tid = str(t["id"])
+    prefix = f"{BASE}/{KEY}/dl" if dl else f"{BASE}/{KEY}"
     return {
-        "id": str(t["id"]),
+        "id": tid,
         "title": t["title"],
         "artist": (t.get("publisher_metadata") or {}).get("artist")
                   or (t.get("user") or {}).get("username", "Unbekannt"),
@@ -82,6 +84,7 @@ def to_track(t):
         "artworkURL": art.replace("-large", "-t500x500") if art else None,
         "format": "mp3",
         "audioQuality": "HIGH",
+        "downloadUrl": f"{prefix}/download/{tid}" if BASE and KEY else None,
     }
 
 
@@ -107,9 +110,9 @@ def youtube_songs(q):
 
 
 def on_youtube(t, yt):
-    info = to_track(t)
-    title = info["title"]
-    need = words(title if " - " in title else f'{title} {info["artist"]}')
+    track_info = to_track(t)
+    title = track_info["title"]
+    need = words(title if " - " in title else f'{title} {track_info["artist"]}')
     return any(need <= w and need & VARIANTS == w & VARIANTS for w in yt)
 
 
@@ -222,10 +225,15 @@ def route(path):
     if dl:
         rest = rest[1:]
     if rest == ["manifest.json"]:
-        return 200, {"id": "local.soundcloud.free" if dl else "local.soundcloud.addon",
-                     "name": "SoundCloud Downloads" if dl else "SoundCloud", "version": "1.0.0",
-                     "resources": ["search", "stream", "download"], "types": ["track"],
-                     "contentType": "music", "allowDownloads": 1}
+        return 200, {
+            "id": "local.soundcloud.free" if dl else "local.soundcloud.addon",
+            "name": "SoundCloud Downloads" if dl else "SoundCloud",
+            "version": "1.0.0",
+            "resources": ["search", "stream", "download"],
+            "types": ["track"],
+            "contentType": "music",
+            "allowDownloads": 1,
+        }
     if rest == ["search"]:
         q = parse_qs(url.query).get("q", [""])[0].strip()
         found = sc(f"{API}/search/tracks", q=q, limit=30)["collection"] if q else []
@@ -236,8 +244,10 @@ def route(path):
                 found = [t for t in found if not on_youtube(t, yt)]
             except Exception as e:
                 print("Fehler: YouTube-Abgleich:", e, flush=True)
-        return 200, {"tracks": [to_track(t) for t in found],
-                     "albums": [], "artists": [], "playlists": []}
+        return 200, {
+            "tracks": [to_track(t, dl=dl) for t in found],
+            "albums": [], "artists": [], "playlists": [],
+        }
     if len(rest) == 2 and rest[0] == "stream" and rest[1].isdigit():
         result = stream(rest[1], dl)
         return (200, result) if result else (404, {"error": "kein voller Stream"})
@@ -375,8 +385,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET":
             self.wfile.write(body)
 
-    def log_message(self, *args):
-        pass
+    def log_message(self, fmt, *args):
+        print("REQ:", self.command, self.path, flush=True)
 
 
 if __name__ == "__main__":

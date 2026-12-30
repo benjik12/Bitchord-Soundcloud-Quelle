@@ -1,5 +1,5 @@
 """SoundCloud-Quelle für BitChord (inoffiziell, nur privat). Ohne Zusatzpakete."""
-import json, os, re
+import json, os, re, shutil, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -9,6 +9,8 @@ API = "https://api-v2.soundcloud.com"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.0"}
 KEY = os.environ.get("ADDON_KEY", "")
 client_id = None
+BASE = os.environ.get("RENDER_EXTERNAL_URL", "")
+links = {}  # track_id -> (Ablaufzeit, MP3-Link)
 
 
 def fetch(url):
@@ -70,10 +72,14 @@ def stream(track_id):
     options = usable(t)
     if not options:
         return None
-    pick = sorted(options, key=lambda x: (x["format"]["protocol"] != "hls", "opus" in x["format"].get("mime_type", "")))[0]
+    pick = next((x for x in options if x["format"]["protocol"] == "progressive"), options[0])
     link = sc(pick["url"], track_authorization=t.get("track_authorization", ""))["url"]
     mime = pick["format"].get("mime_type", "")
     codec = "mp3" if "mpeg" in mime else "opus" if "opus" in mime else "aac"
+    if pick["format"]["protocol"] == "progressive":
+        # über unseren Server leiten, damit Vor- und Zurückspulen sauber geht
+        links[track_id] = (time.time() + 300, link)
+        link = f"{BASE}/{KEY}/audio/{track_id}"
     return {"url": link, "format": codec, "codec": codec, "quality": "HIGH",
             "manifest": "hls" if pick["format"]["protocol"] == "hls" else "none"}
 
@@ -102,7 +108,44 @@ def route(path):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def audio(self, track_id):
+        """MP3 weiterreichen, inklusive Range-Anfragen zum Spulen."""
+        if links.get(track_id, (0, ""))[0] < time.time():
+            stream(track_id)
+        headers = dict(UA)
+        if self.headers.get("Range"):
+            headers["Range"] = self.headers["Range"]
+        req = Request(links[track_id][1], headers=headers, method=self.command)
+        try:
+            upstream = urlopen(req, timeout=20)
+        except HTTPError as e:
+            upstream = e  # z. B. 416 unverändert durchreichen
+            links.pop(track_id, None)
+        with upstream:
+            self.send_response(upstream.status if hasattr(upstream, "status") else upstream.code)
+            for name in ("Content-Type", "Content-Length", "Content-Range"):
+                if upstream.headers.get(name):
+                    self.send_header(name, upstream.headers[name])
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            if self.command == "GET":
+                try:
+                    shutil.copyfileobj(upstream, self.wfile)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # App hat beim Spulen die Verbindung gewechselt
+
+    def do_HEAD(self):
+        self.do_GET()
+
     def do_GET(self):
+        parts = urlsplit(self.path).path.strip("/").split("/")
+        if KEY and len(parts) == 3 and parts[:2] == [KEY, "audio"] and parts[2].isdigit():
+            try:
+                self.audio(parts[2])
+            except Exception as e:
+                print("Fehler:", e, flush=True)
+                self.send_error(502)
+            return
         try:
             status, data = route(self.path)
         except Exception as e:
@@ -114,7 +157,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command == "GET":
+            self.wfile.write(body)
 
     def log_message(self, *args):
         pass  # Pfad enthält den Key, deshalb nicht loggen

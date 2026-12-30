@@ -1,5 +1,5 @@
 """SoundCloud-Quelle für BitChord (inoffiziell, nur privat). Ohne Zusatzpakete."""
-import json, os, re, shutil, subprocess, tempfile, threading, time
+import json, os, re, shutil, subprocess, tempfile, threading, time, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -69,6 +69,34 @@ def to_track(t):
     }
 
 
+VARIANTS = {"remix", "slowed", "sped", "speed", "nightcore", "reverb", "edit", "bootleg",
+            "cover", "live", "mashup", "hoodtrap", "instrumental", "extended"}
+FILLER = {"official", "video", "audio", "music", "lyrics", "hd", "feat", "ft", "and", "the", "x"}
+
+
+def words(text):
+    text = unicodedata.normalize("NFKD", text).lower()
+    return set(re.findall(r"[^\W_]+", text)) - FILLER
+
+
+def youtube_songs(q):
+    """Titel und Künstler der YouTube-Treffer als Wortmengen."""
+    from ytmusicapi import YTMusic
+    yt, found = YTMusic(), []
+    for kind in ("songs", "videos"):
+        for r in yt.search(q, filter=kind, limit=40):
+            artists = " ".join(a["name"] for a in r.get("artists") or [])
+            found.append(words(f'{r.get("title", "")} {artists}'))
+    return found
+
+
+def on_youtube(t, yt):
+    info = to_track(t)
+    title = info["title"]
+    need = words(title if " - " in title else f'{title} {info["artist"]}')
+    return any(need <= w and need & VARIANTS == w & VARIANTS for w in yt)
+
+
 def free(t):
     """Künstler hat den Download selbst freigegeben."""
     return bool(t.get("downloadable") and t.get("has_downloads_left", True))
@@ -127,7 +155,14 @@ def route(path):
     if rest == ["search"]:
         q = parse_qs(url.query).get("q", [""])[0].strip()
         found = sc(f"{API}/search/tracks", q=q, limit=30)["collection"] if q else []
-        return 200, {"tracks": [to_track(t) for t in found if usable(t) and (not dl or free(t))],
+        found = [t for t in found if usable(t) and (not dl or free(t))]
+        if found and not dl:
+            try:
+                yt = youtube_songs(q)
+                found = [t for t in found if not on_youtube(t, yt)]
+            except Exception as e:  # ohne YouTube lieber alles zeigen
+                print("Fehler: YouTube-Abgleich:", e, flush=True)
+        return 200, {"tracks": [to_track(t) for t in found],
                      "albums": [], "artists": [], "playlists": []}
     if len(rest) == 2 and rest[0] == "stream" and rest[1].isdigit():
         result = stream(rest[1], dl)

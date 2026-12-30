@@ -1,4 +1,4 @@
-"""SoundCloud-Quelle für BitChord (inoffiziell, nur privat). Ohne Zusatzpakete."""
+""SoundCloud-Quelle für BitChord (inoffiziell, nur privat). Ohne Zusatzpakete."""
 import json, os, re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError

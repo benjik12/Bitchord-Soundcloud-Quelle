@@ -1,4 +1,4 @@
-"""SoundCloud-Quelle für BitChord (inoffiziell, nur privat). Ohne Zusatzpakete."""
+"""SoundCloud- & YT-Music-Quelle für BitChord (inoffiziell, nur privat)."""
 import json, os, re, shutil, subprocess, tempfile, threading, time, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
@@ -10,12 +10,15 @@ UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.
 KEY = os.environ.get("ADDON_KEY", "")
 YTDLP = os.environ.get("YTDLP_BIN", "yt-dlp")
 DL_DIR = os.environ.get("DOWNLOAD_DIR", os.path.join(tempfile.gettempdir(), "bitchord_dl"))
+INCLUDE_YTM = os.environ.get("INCLUDE_YTM", "1") not in ("0", "false", "False")
 client_id = None
 BASE = os.environ.get("RENDER_EXTERNAL_URL", "")
 lock = threading.Lock()
 dl_lock = threading.Lock()
+ytm_lock = threading.Lock()
+_ytm = None
 CACHE = tempfile.mkdtemp()
-links = {}  # track_id -> (Ablaufzeit, MP3-Link)
+links = {}  # track_id -> (Ablaufzeit, Stream-Link)
 
 
 def fetch(url):
@@ -47,6 +50,15 @@ def sc(url, **params):
                 raise
             client_id = None
     raise RuntimeError("SoundCloud verweigert den Zugriff")
+
+
+def get_ytm():
+    global _ytm
+    with ytm_lock:
+        if _ytm is None:
+            from ytmusicapi import YTMusic
+            _ytm = YTMusic()
+        return _ytm
 
 
 def usable(t):
@@ -84,36 +96,72 @@ def to_track(t, dl=False):
         "artworkURL": art.replace("-large", "-t500x500") if art else None,
         "format": "mp3",
         "audioQuality": "HIGH",
-        "downloadUrl": f"{prefix}/download/{tid}" if BASE and KEY else None,
+        "source": "soundcloud",
+        "downloadUrl": f"{prefix}/download/{quote(tid, safe='')}" if BASE and KEY else None,
     }
 
 
-VARIANTS = {"remix", "slowed", "sped", "speed", "nightcore", "reverb", "edit", "bootleg",
-            "cover", "live", "mashup", "hoodtrap", "instrumental", "extended"}
-FILLER = {"official", "video", "audio", "music", "lyrics", "hd", "feat", "ft", "and", "the", "x"}
+def parse_duration_sec(val):
+    if isinstance(val, (int, float)):
+        return int(val)
+    if not val or not isinstance(val, str):
+        return 0
+    parts = [int(p) for p in val.split(":") if p.isdigit()]
+    if not parts:
+        return 0
+    sec = 0
+    for p in parts:
+        sec = sec * 60 + p
+    return sec
 
 
-def words(text):
-    text = unicodedata.normalize("NFKD", text).lower()
-    return set(re.findall(r"[^\W_]+", text)) - FILLER
+def ytm_to_track(item, dl=False):
+    vid = item.get("videoId")
+    if not vid:
+        return None
+    tid = f"yt_{vid}"
+    thumbs = item.get("thumbnails") or []
+    art = thumbs[-1].get("url") if thumbs else None
+    artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []) if a.get("name")) or "Unbekannt"
+    album_name = (item.get("album") or {}).get("name") or "YT Music"
+    prefix = f"{BASE}/{KEY}/dl" if dl else f"{BASE}/{KEY}"
+    return {
+        "id": tid,
+        "title": item.get("title") or vid,
+        "artist": artists,
+        "album": f"YT Music · {album_name}",
+        "duration": parse_duration_sec(item.get("length") or item.get("duration")),
+        "artworkURL": art,
+        "format": "mp3",
+        "audioQuality": "HIGH",
+        "source": "ytmusic",
+        "downloadUrl": f"{prefix}/download/{quote(tid, safe='')}" if BASE and KEY else None,
+    }
 
 
-def youtube_songs(q):
-    """Titel und Künstler der YouTube-Treffer als Wortmengen."""
-    from ytmusicapi import YTMusic
-    yt, found = YTMusic(), []
-    for kind in ("songs", "videos"):
-        for r in yt.search(q, filter=kind, limit=40):
-            artists = " ".join(a["name"] for a in r.get("artists") or [])
-            found.append(words(f'{r.get("title", "")} {artists}'))
-    return found
-
-
-def on_youtube(t, yt):
-    track_info = to_track(t)
-    title = track_info["title"]
-    need = words(title if " - " in title else f'{title} {track_info["artist"]}')
-    return any(need <= w and need & VARIANTS == w & VARIANTS for w in yt)
+def search_ytm(q, dl=False, limit=15):
+    if not INCLUDE_YTM or not q:
+        return []
+    try:
+        yt = get_ytm()
+        seen, out = set(), []
+        for kind in ("songs", "videos"):
+            for r in yt.search(q, filter=kind, limit=limit):
+                vid = r.get("videoId")
+                if not vid or vid in seen:
+                    continue
+                seen.add(vid)
+                tr = ytm_to_track(r, dl=dl)
+                if tr:
+                    out.append(tr)
+                if len(out) >= limit:
+                    break
+            if len(out) >= limit:
+                break
+        return out
+    except Exception as e:
+        print("Fehler: YT-Music-Suche:", e, flush=True)
+        return []
 
 
 def free(t):
@@ -131,7 +179,17 @@ def ffmpeg_path():
         return None
 
 
+def is_yt_id(track_id):
+    return track_id.startswith("yt_") and len(track_id) > 3
+
+
+def yt_video_id(track_id):
+    return track_id[3:]
+
+
 def track_url(track_id):
+    if is_yt_id(track_id):
+        return f"https://music.youtube.com/watch?v={yt_video_id(track_id)}"
     try:
         t = sc(f"{API}/tracks/{track_id}")
         if t.get("permalink_url"):
@@ -143,9 +201,10 @@ def track_url(track_id):
 
 def fetch_download(track_id):
     os.makedirs(DL_DIR, exist_ok=True)
+    tag = f"[{yt_video_id(track_id) if is_yt_id(track_id) else track_id}].mp3"
     existing = [
         os.path.join(DL_DIR, f) for f in os.listdir(DL_DIR)
-        if f.endswith(".mp3") and f"[{track_id}].mp3" in f
+        if f.endswith(".mp3") and tag in f
     ]
     if existing:
         return existing[0]
@@ -153,7 +212,7 @@ def fetch_download(track_id):
     with dl_lock:
         existing = [
             os.path.join(DL_DIR, f) for f in os.listdir(DL_DIR)
-            if f.endswith(".mp3") and f"[{track_id}].mp3" in f
+            if f.endswith(".mp3") and tag in f
         ]
         if existing:
             return existing[0]
@@ -171,14 +230,29 @@ def fetch_download(track_id):
 
         files = [
             os.path.join(DL_DIR, f) for f in os.listdir(DL_DIR)
-            if f.endswith(".mp3") and f"[{track_id}].mp3" in f
+            if f.endswith(".mp3") and tag in f
         ]
         if not files:
             raise RuntimeError("Download-Datei nicht gefunden")
         return files[0]
 
 
+def yt_stream_url(track_id):
+    cmd = [YTDLP, "--no-playlist", "-f", "bestaudio[ext=m4a]/bestaudio/best", "-g", track_url(track_id)]
+    out = subprocess.check_output(cmd, text=True, timeout=60).strip().splitlines()
+    if not out:
+        raise RuntimeError("Kein YT-Stream gefunden")
+    return out[0]
+
+
 def stream(track_id, only_free=False):
+    if is_yt_id(track_id):
+        if only_free:
+            return None
+        url = yt_stream_url(track_id)
+        codec = "aac" if "m4a" in url or "mp4" in url else "mp3"
+        return {"url": url, "format": codec, "codec": codec, "quality": "HIGH", "manifest": "none"}
+
     t = sc(f"{API}/tracks/{track_id}")
     options = usable(t) if not only_free or free(t) else []
     if not options:
@@ -190,7 +264,7 @@ def stream(track_id, only_free=False):
     hls = pick["format"]["protocol"] == "hls"
     if hls and codec == "aac" or not hls:
         links[track_id] = (time.time() + 300, link)
-        link = f"{BASE}/{KEY}/audio/{track_id}"
+        link = f"{BASE}/{KEY}/audio/{quote(track_id, safe='')}"
     return {"url": link, "format": codec, "codec": codec, "quality": "HIGH",
             "manifest": "hls" if "/audio/" not in link else "none"}
 
@@ -213,6 +287,10 @@ def buffered(track_id, playlist):
     return path
 
 
+def valid_track_id(tid):
+    return tid.isdigit() or bool(re.fullmatch(r"yt_[A-Za-z0-9_-]{6,20}", tid))
+
+
 def route(path):
     url = urlsplit(path)
     if url.path == "/health":
@@ -226,9 +304,9 @@ def route(path):
         rest = rest[1:]
     if rest == ["manifest.json"]:
         return 200, {
-            "id": "local.soundcloud.free" if dl else "local.soundcloud.addon",
-            "name": "SoundCloud Downloads" if dl else "SoundCloud",
-            "version": "1.0.0",
+            "id": "local.soundcloud.free" if dl else "local.soundcloud.ytm.addon",
+            "name": "SoundCloud Downloads" if dl else "SoundCloud + YT Music",
+            "version": "1.2.0",
             "resources": ["search", "stream", "download"],
             "types": ["track"],
             "contentType": "music",
@@ -236,14 +314,20 @@ def route(path):
         }
     if rest == ["search"]:
         q = parse_qs(url.query).get("q", [""])[0].strip()
-        found = sc(f"{API}/search/tracks", q=q, limit=30)["collection"] if q else []
-        found = [t for t in found if usable(t) and (not dl or free(t))]
-        # YouTube-Abgleich deaktiviert, damit SC- und YT-Music-Treffer nebeneinander nutzbar bleiben
-        return 200, {
-            "tracks": [to_track(t, dl=dl) for t in found],
-            "albums": [], "artists": [], "playlists": [],
-        }
-    if len(rest) == 2 and rest[0] == "stream" and rest[1].isdigit():
+        sc_tracks = []
+        if q:
+            found = sc(f"{API}/search/tracks", q=q, limit=25)["collection"]
+            found = [t for t in found if usable(t) and (not dl or free(t))]
+            sc_tracks = [to_track(t, dl=dl) for t in found]
+        yt_tracks = [] if dl else search_ytm(q, dl=dl, limit=15)
+        mixed = []
+        for i in range(max(len(sc_tracks), len(yt_tracks))):
+            if i < len(sc_tracks):
+                mixed.append(sc_tracks[i])
+            if i < len(yt_tracks):
+                mixed.append(yt_tracks[i])
+        return 200, {"tracks": mixed, "albums": [], "artists": [], "playlists": []}
+    if len(rest) == 2 and rest[0] == "stream" and valid_track_id(rest[1]):
         result = stream(rest[1], dl)
         return (200, result) if result else (404, {"error": "kein voller Stream"})
     return 404, {"error": "not found"}
@@ -256,7 +340,7 @@ def parse_download_id(path):
     rest = parts[1:]
     if rest[:1] == ["dl"]:
         rest = rest[1:]
-    if len(rest) == 2 and rest[0] == "download" and rest[1].isdigit():
+    if len(rest) == 2 and rest[0] == "download" and valid_track_id(rest[1]):
         return rest[1]
     return None
 
@@ -349,7 +433,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parts = urlsplit(self.path).path.strip("/").split("/")
-        if KEY and len(parts) == 3 and parts[:2] == [KEY, "audio"] and parts[2].isdigit():
+        if KEY and len(parts) == 3 and parts[:2] == [KEY, "audio"] and valid_track_id(parts[2]):
             try:
                 self.audio(parts[2])
             except Exception as e:

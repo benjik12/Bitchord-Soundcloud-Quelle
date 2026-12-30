@@ -1,5 +1,5 @@
 """SoundCloud-Quelle für BitChord (inoffiziell, nur privat). Ohne Zusatzpakete."""
-import json, os, re, shutil, time
+import json, os, re, shutil, subprocess, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -10,6 +10,8 @@ UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.
 KEY = os.environ.get("ADDON_KEY", "")
 client_id = None
 BASE = os.environ.get("RENDER_EXTERNAL_URL", "")
+lock = threading.Lock()
+CACHE = tempfile.mkdtemp()
 links = {}  # track_id -> (Ablaufzeit, MP3-Link)
 
 
@@ -76,12 +78,29 @@ def stream(track_id):
     link = sc(pick["url"], track_authorization=t.get("track_authorization", ""))["url"]
     mime = pick["format"].get("mime_type", "")
     codec = "mp3" if "mpeg" in mime else "opus" if "opus" in mime else "aac"
-    if pick["format"]["protocol"] == "progressive":
+    hls = pick["format"]["protocol"] == "hls"
+    if hls and codec == "aac" or not hls:
         # über unseren Server leiten, damit Vor- und Zurückspulen sauber geht
         links[track_id] = (time.time() + 300, link)
         link = f"{BASE}/{KEY}/audio/{track_id}"
     return {"url": link, "format": codec, "codec": codec, "quality": "HIGH",
-            "manifest": "hls" if pick["format"]["protocol"] == "hls" else "none"}
+            "manifest": "hls" if "/audio/" not in link else "none"}
+
+
+def buffered(track_id, playlist):
+    """HLS-Häppchen kurzzeitig zu einer spulbaren M4A zusammensetzen."""
+    path = os.path.join(CACHE, track_id + ".m4a")
+    with lock:
+        if not os.path.exists(path):
+            import imageio_ffmpeg
+            subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
+                            "-i", playlist, "-vn", "-c", "copy", "-movflags", "+faststart",
+                            "-f", "mp4", path + ".part"], check=True, timeout=60)
+            os.replace(path + ".part", path)
+            old = sorted((os.path.join(CACHE, f) for f in os.listdir(CACHE)), key=os.path.getmtime)
+            for f in old[:-3]:  # nur die letzten 3 Songs behalten
+                os.remove(f)
+    return path
 
 
 def route(path):
@@ -112,6 +131,8 @@ class Handler(BaseHTTPRequestHandler):
         """MP3 weiterreichen, inklusive Range-Anfragen zum Spulen."""
         if links.get(track_id, (0, ""))[0] < time.time():
             stream(track_id)
+        if ".m3u8" in links[track_id][1]:
+            return self.send_file(buffered(track_id, links[track_id][1]))
         headers = dict(UA)
         if self.headers.get("Range"):
             headers["Range"] = self.headers["Range"]
@@ -133,6 +154,40 @@ class Handler(BaseHTTPRequestHandler):
                     shutil.copyfileobj(upstream, self.wfile)
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # App hat beim Spulen die Verbindung gewechselt
+
+    def send_file(self, path):
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            start, end, status = 0, size - 1, 200
+            m = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", ""))
+            if m and any(m.groups()):
+                a, b = m.groups()
+                if a:
+                    start, end = int(a), min(int(b), end) if b else end
+                else:
+                    start = max(size - int(b), 0)
+                status = 206
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
+            self.send_response(status)
+            self.send_header("Content-Type", "audio/mp4")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            if self.command == "GET":
+                f.seek(start)
+                left = end - start + 1
+                try:
+                    while left and (chunk := f.read(min(left, 65536))):
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
     def do_HEAD(self):
         self.do_GET()

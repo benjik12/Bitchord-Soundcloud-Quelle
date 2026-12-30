@@ -238,12 +238,7 @@ def route(path):
         q = parse_qs(url.query).get("q", [""])[0].strip()
         found = sc(f"{API}/search/tracks", q=q, limit=30)["collection"] if q else []
         found = [t for t in found if usable(t) and (not dl or free(t))]
-        if found and not dl:
-            try:
-                yt = youtube_songs(q)
-                found = [t for t in found if not on_youtube(t, yt)]
-            except Exception as e:
-                print("Fehler: YouTube-Abgleich:", e, flush=True)
+        # YouTube-Abgleich deaktiviert, damit SC- und YT-Music-Treffer nebeneinander nutzbar bleiben
         return 200, {
             "tracks": [to_track(t, dl=dl) for t in found],
             "albums": [], "artists": [], "playlists": [],
@@ -385,8 +380,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET":
             self.wfile.write(body)
 
-    def log_message(self, fmt, *args):
-        print("REQ:", self.command, self.path, flush=True)
+    def log_message(self, *args):
+        pass
 
 
 if __name__ == "__main__":

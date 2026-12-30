@@ -70,7 +70,7 @@ def stream(track_id):
     options = usable(t)
     if not options:
         return None
-    pick = next((x for x in options if x["format"]["protocol"] == "progressive"), options[0])
+    pick = sorted(options, key=lambda x: (x["format"]["protocol"] != "hls", "opus" in x["format"].get("mime_type", "")))[0]
     link = sc(pick["url"], track_authorization=t.get("track_authorization", ""))["url"]
     mime = pick["format"].get("mime_type", "")
     codec = "mp3" if "mpeg" in mime else "opus" if "opus" in mime else "aac"

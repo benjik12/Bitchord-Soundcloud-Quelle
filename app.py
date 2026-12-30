@@ -69,9 +69,14 @@ def to_track(t):
     }
 
 
-def stream(track_id):
+def free(t):
+    """Künstler hat den Download selbst freigegeben."""
+    return bool(t.get("downloadable") and t.get("has_downloads_left", True))
+
+
+def stream(track_id, only_free=False):
     t = sc(f"{API}/tracks/{track_id}")
-    options = usable(t)
+    options = usable(t) if not only_free or free(t) else []
     if not options:
         return None
     pick = next((x for x in options if x["format"]["protocol"] == "progressive"), options[0])
@@ -111,17 +116,21 @@ def route(path):
     if not KEY or parts[0] != KEY:
         return 404, {"error": "not found"}
     rest = parts[1:]
+    dl = rest[:1] == ["dl"]  # zweite Quelle: nur freigegebene Songs, mit Download
+    if dl:
+        rest = rest[1:]
     if rest == ["manifest.json"]:
-        return 200, {"id": "local.soundcloud.addon", "name": "SoundCloud", "version": "1.0.0",
+        return 200, {"id": "local.soundcloud.free" if dl else "local.soundcloud.addon",
+                     "name": "SoundCloud Downloads" if dl else "SoundCloud", "version": "1.0.0",
                      "resources": ["search", "stream"], "types": ["track"],
-                     "contentType": "music", "allowDownloads": 0}
+                     "contentType": "music", "allowDownloads": 1 if dl else 0}
     if rest == ["search"]:
         q = parse_qs(url.query).get("q", [""])[0].strip()
         found = sc(f"{API}/search/tracks", q=q, limit=30)["collection"] if q else []
-        return 200, {"tracks": [to_track(t) for t in found if usable(t)],
+        return 200, {"tracks": [to_track(t) for t in found if usable(t) and (not dl or free(t))],
                      "albums": [], "artists": [], "playlists": []}
     if len(rest) == 2 and rest[0] == "stream" and rest[1].isdigit():
-        result = stream(rest[1])
+        result = stream(rest[1], dl)
         return (200, result) if result else (404, {"error": "kein voller Stream"})
     return 404, {"error": "not found"}
 

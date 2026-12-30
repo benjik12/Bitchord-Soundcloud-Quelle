@@ -1,4 +1,4 @@
-"""SoundCloud- & YT-Music-Quelle für BitChord (inoffiziell, nur privat)."""
+# Privates BitChord-Addon: SoundCloud + optional YT Music + Download über yt-dlp
 import json, os, re, shutil, subprocess, tempfile, threading, time, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
@@ -7,169 +7,53 @@ from urllib.request import Request, urlopen
 
 API = "https://api-v2.soundcloud.com"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.0"}
+
 KEY = os.environ.get("ADDON_KEY", "")
+BASE = os.environ.get("RENDER_EXTERNAL_URL", "")
 YTDLP = os.environ.get("YTDLP_BIN", "yt-dlp")
 DL_DIR = os.environ.get("DOWNLOAD_DIR", os.path.join(tempfile.gettempdir(), "bitchord_dl"))
-INCLUDE_YTM = os.environ.get("INCLUDE_YTM", "1") not in ("0", "false", "False")
+USE_YTM = os.environ.get("INCLUDE_YTM", "1").lower() not in ("0", "false", "no")
+
 client_id = None
-BASE = os.environ.get("RENDER_EXTERNAL_URL", "")
-lock = threading.Lock()
-dl_lock = threading.Lock()
-ytm_lock = threading.Lock()
-_ytm = None
+ytm = None
 CACHE = tempfile.mkdtemp()
-links = {}  # track_id -> (Ablaufzeit, Stream-Link)
+links = {}  # track_id -> (expires, url)
+
+hls_lock = threading.Lock()
+dl_lock = threading.Lock()
 
 
-def fetch(url):
+def get_text(url):
     with urlopen(Request(url, headers=UA), timeout=15) as r:
         return r.read().decode("utf-8", "replace")
 
 
-def find_client_id():
-    """Öffentliche client_id aus den Skripten der SoundCloud-Webseite lesen."""
-    html = fetch("https://soundcloud.com/")
-    scripts = re.findall(r'src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)"', html)
-    for src in reversed(scripts):
-        m = re.search(r'client_id\s*[:=]\s*"([A-Za-z0-9]{32})"', fetch(src))
+def grab_client_id():
+    html = get_text("https://soundcloud.com/")
+    for src in reversed(re.findall(r'src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)"', html)):
+        m = re.search(r'client_id\s*[:=]\s*"([A-Za-z0-9]{32})"', get_text(src))
         if m:
             return m.group(1)
-    raise RuntimeError("client_id nicht gefunden")
+    raise RuntimeError("keine client_id gefunden")
 
 
-def sc(url, **params):
-    """API-Aufruf; bei abgelaufener client_id einmal neu holen."""
+def sc_get(path, **params):
     global client_id
     for _ in range(2):
-        client_id = client_id or find_client_id()
-        sep = "&" if "?" in url else "?"
+        if not client_id:
+            client_id = grab_client_id()
+        sep = "&" if "?" in path else "?"
+        q = urlencode({**params, "client_id": client_id})
         try:
-            return json.loads(fetch(url + sep + urlencode({**params, "client_id": client_id})))
+            return json.loads(get_text(path + sep + q))
         except HTTPError as e:
             if e.code not in (401, 403):
                 raise
             client_id = None
-    raise RuntimeError("SoundCloud verweigert den Zugriff")
+    raise RuntimeError("soundcloud blockt")
 
 
-def get_ytm():
-    global _ytm
-    with ytm_lock:
-        if _ytm is None:
-            from ytmusicapi import YTMusic
-            _ytm = YTMusic()
-        return _ytm
-
-
-def usable(t):
-    """Nur volle, unverschlüsselte Streams (keine Vorschau, kein DRM)."""
-    if t.get("policy") in ("SNIP", "BLOCK"):
-        return []
-    return [x for x in (t.get("media") or {}).get("transcodings", [])
-            if not x.get("snipped") and x["format"]["protocol"] in ("progressive", "hls")]
-
-
-def info(t):
-    """Datum, Plays, Likes und Kommentare als kurzer Text fürs Album-Feld."""
-    date = (t.get("release_date") or t.get("display_date") or t.get("created_at") or "")[:10]
-    parts = ["SoundCloud"]
-    if date:
-        parts.append(".".join(reversed(date.split("-"))))
-    for field, label in (("playback_count", "Plays"), ("likes_count", "Likes"),
-                         ("comment_count", "Kommentare")):
-        if t.get(field) is not None:
-            parts.append(f"{t[field]:,} {label}".replace(",", "."))
-    return " · ".join(parts)
-
-
-def to_track(t, dl=False):
-    art = t.get("artwork_url")
-    tid = str(t["id"])
-    prefix = f"{BASE}/{KEY}/dl" if dl else f"{BASE}/{KEY}"
-    return {
-        "id": tid,
-        "title": t["title"],
-        "artist": (t.get("publisher_metadata") or {}).get("artist")
-                  or (t.get("user") or {}).get("username", "Unbekannt"),
-        "album": info(t),
-        "duration": round(t["duration"] / 1000),
-        "artworkURL": art.replace("-large", "-t500x500") if art else None,
-        "format": "mp3",
-        "audioQuality": "HIGH",
-        "source": "soundcloud",
-        "downloadUrl": f"{prefix}/download/{quote(tid, safe='')}" if BASE and KEY else None,
-    }
-
-
-def parse_duration_sec(val):
-    if isinstance(val, (int, float)):
-        return int(val)
-    if not val or not isinstance(val, str):
-        return 0
-    parts = [int(p) for p in val.split(":") if p.isdigit()]
-    if not parts:
-        return 0
-    sec = 0
-    for p in parts:
-        sec = sec * 60 + p
-    return sec
-
-
-def ytm_to_track(item, dl=False):
-    vid = item.get("videoId")
-    if not vid:
-        return None
-    tid = f"yt_{vid}"
-    thumbs = item.get("thumbnails") or []
-    art = thumbs[-1].get("url") if thumbs else None
-    artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []) if a.get("name")) or "Unbekannt"
-    album_name = (item.get("album") or {}).get("name") or "YT Music"
-    prefix = f"{BASE}/{KEY}/dl" if dl else f"{BASE}/{KEY}"
-    return {
-        "id": tid,
-        "title": item.get("title") or vid,
-        "artist": artists,
-        "album": f"YT Music · {album_name}",
-        "duration": parse_duration_sec(item.get("length") or item.get("duration")),
-        "artworkURL": art,
-        "format": "mp3",
-        "audioQuality": "HIGH",
-        "source": "ytmusic",
-        "downloadUrl": f"{prefix}/download/{quote(tid, safe='')}" if BASE and KEY else None,
-    }
-
-
-def search_ytm(q, dl=False, limit=15):
-    if not INCLUDE_YTM or not q:
-        return []
-    try:
-        yt = get_ytm()
-        seen, out = set(), []
-        for kind in ("songs", "videos"):
-            for r in yt.search(q, filter=kind, limit=limit):
-                vid = r.get("videoId")
-                if not vid or vid in seen:
-                    continue
-                seen.add(vid)
-                tr = ytm_to_track(r, dl=dl)
-                if tr:
-                    out.append(tr)
-                if len(out) >= limit:
-                    break
-            if len(out) >= limit:
-                break
-        return out
-    except Exception as e:
-        print("Fehler: YT-Music-Suche:", e, flush=True)
-        return []
-
-
-def free(t):
-    """Künstler hat den Download selbst freigegeben."""
-    return bool(t.get("downloadable") and t.get("has_downloads_left", True))
-
-
-def ffmpeg_path():
+def find_ffmpeg():
     if shutil.which("ffmpeg"):
         return "ffmpeg"
     try:
@@ -179,129 +63,209 @@ def ffmpeg_path():
         return None
 
 
-def is_yt_id(track_id):
-    return track_id.startswith("yt_") and len(track_id) > 3
+def is_full_stream(t):
+    if t.get("policy") in ("SNIP", "BLOCK"):
+        return False
+    trans = (t.get("media") or {}).get("transcodings") or []
+    return any(not x.get("snipped") and x["format"]["protocol"] in ("progressive", "hls") for x in trans)
 
 
-def yt_video_id(track_id):
-    return track_id[3:]
+def is_free_dl(t):
+    return bool(t.get("downloadable") and t.get("has_downloads_left", True))
 
 
-def track_url(track_id):
-    if is_yt_id(track_id):
-        return f"https://music.youtube.com/watch?v={yt_video_id(track_id)}"
+def meta_line(t):
+    date = (t.get("release_date") or t.get("display_date") or t.get("created_at") or "")[:10]
+    out = ["SoundCloud"]
+    if date:
+        out.append(".".join(reversed(date.split("-"))))
+    for k, label in (("playback_count", "Plays"), ("likes_count", "Likes"), ("comment_count", "Kommentare")):
+        if t.get(k) is not None:
+            out.append(f"{t[k]:,} {label}".replace(",", "."))
+    return " · ".join(out)
+
+
+def sc_track(t, dl=False):
+    tid = str(t["id"])
+    art = t.get("artwork_url")
+    prefix = f"{BASE}/{KEY}/dl" if dl else f"{BASE}/{KEY}"
+    return {
+        "id": tid,
+        "title": t["title"],
+        "artist": (t.get("publisher_metadata") or {}).get("artist") or (t.get("user") or {}).get("username", "Unbekannt"),
+        "album": meta_line(t),
+        "duration": round(t["duration"] / 1000),
+        "artworkURL": art.replace("-large", "-t500x500") if art else None,
+        "format": "mp3",
+        "audioQuality": "HIGH",
+        "source": "soundcloud",
+        "downloadUrl": f"{prefix}/download/{tid}" if BASE and KEY else None,
+    }
+
+
+def parse_len(v):
+    if isinstance(v, (int, float)):
+        return int(v)
+    if not isinstance(v, str):
+        return 0
+    sec = 0
+    for part in v.split(":"):
+        if part.isdigit():
+            sec = sec * 60 + int(part)
+    return sec
+
+
+def ytm_search(q, dl=False, limit=15):
+    global ytm
+    if not USE_YTM or not q:
+        return []
     try:
-        t = sc(f"{API}/tracks/{track_id}")
+        if ytm is None:
+            from ytmusicapi import YTMusic
+            ytm = YTMusic()
+    except Exception as e:
+        print("ytmusicapi fehlt/kaputt:", e, flush=True)
+        return []
+
+    prefix = f"{BASE}/{KEY}/dl" if dl else f"{BASE}/{KEY}"
+    seen, tracks = set(), []
+    for flt in ("songs", "videos"):
+        try:
+            rows = ytm.search(q, filter=flt, limit=limit)
+        except Exception as e:
+            print("ytm search error:", e, flush=True)
+            continue
+        for r in rows:
+            vid = r.get("videoId")
+            if not vid or vid in seen:
+                continue
+            seen.add(vid)
+            thumbs = r.get("thumbnails") or []
+            artists = ", ".join(a["name"] for a in (r.get("artists") or []) if a.get("name")) or "Unbekannt"
+            album = (r.get("album") or {}).get("name") or "YT Music"
+            tid = f"yt_{vid}"
+            tracks.append({
+                "id": tid,
+                "title": r.get("title") or vid,
+                "artist": artists,
+                "album": f"YT Music · {album}",
+                "duration": parse_len(r.get("length") or r.get("duration")),
+                "artworkURL": thumbs[-1].get("url") if thumbs else None,
+                "format": "mp3",
+                "audioQuality": "HIGH",
+                "source": "ytmusic",
+                "downloadUrl": f"{prefix}/download/{tid}" if BASE and KEY else None,
+            })
+            if len(tracks) >= limit:
+                return tracks
+    return tracks
+
+
+def source_url(tid):
+    if tid.startswith("yt_"):
+        return f"https://music.youtube.com/watch?v={tid[3:]}"
+    try:
+        t = sc_get(f"{API}/tracks/{tid}")
         if t.get("permalink_url"):
             return t["permalink_url"]
     except Exception:
         pass
-    return f"https://soundcloud.com/tracks/{track_id}"
+    return f"https://soundcloud.com/tracks/{tid}"
 
 
-def fetch_download(track_id):
+def run_ytdlp_mp3(tid):
     os.makedirs(DL_DIR, exist_ok=True)
-    tag = f"[{yt_video_id(track_id) if is_yt_id(track_id) else track_id}].mp3"
-    existing = [
-        os.path.join(DL_DIR, f) for f in os.listdir(DL_DIR)
-        if f.endswith(".mp3") and tag in f
-    ]
-    if existing:
-        return existing[0]
+    raw_id = tid[3:] if tid.startswith("yt_") else tid
+    marker = f"[{raw_id}].mp3"
 
     with dl_lock:
-        existing = [
-            os.path.join(DL_DIR, f) for f in os.listdir(DL_DIR)
-            if f.endswith(".mp3") and tag in f
-        ]
-        if existing:
-            return existing[0]
+        for name in os.listdir(DL_DIR):
+            if name.endswith(".mp3") and marker in name:
+                return os.path.join(DL_DIR, name)
 
-        cmd = [
-            YTDLP, "--no-playlist", "--no-progress",
-            "-x", "--audio-format", "mp3", "--audio-quality", "0",
-            "-o", os.path.join(DL_DIR, "%(title)s [%(id)s].%(ext)s"),
-        ]
-        ff = ffmpeg_path()
+        out = os.path.join(DL_DIR, "%(title)s [%(id)s].%(ext)s")
+        cmd = [YTDLP, "--no-playlist", "--no-progress", "-x", "--audio-format", "mp3", "--audio-quality", "0", "-o", out]
+        ff = find_ffmpeg()
         if ff:
             cmd += ["--ffmpeg-location", ff]
-        cmd.append(track_url(track_id))
+        cmd.append(source_url(tid))
         subprocess.run(cmd, check=True, timeout=300)
 
-        files = [
-            os.path.join(DL_DIR, f) for f in os.listdir(DL_DIR)
-            if f.endswith(".mp3") and tag in f
-        ]
-        if not files:
-            raise RuntimeError("Download-Datei nicht gefunden")
-        return files[0]
+        for name in os.listdir(DL_DIR):
+            if name.endswith(".mp3") and marker in name:
+                return os.path.join(DL_DIR, name)
+        raise RuntimeError("mp3 nach yt-dlp nicht gefunden")
 
 
-def yt_stream_url(track_id):
-    cmd = [YTDLP, "--no-playlist", "-f", "bestaudio[ext=m4a]/bestaudio/best", "-g", track_url(track_id)]
-    out = subprocess.check_output(cmd, text=True, timeout=60).strip().splitlines()
-    if not out:
-        raise RuntimeError("Kein YT-Stream gefunden")
-    return out[0]
-
-
-def stream(track_id, only_free=False):
-    if is_yt_id(track_id):
+def get_stream(tid, only_free=False):
+    if tid.startswith("yt_"):
         if only_free:
             return None
-        url = yt_stream_url(track_id)
-        codec = "aac" if "m4a" in url or "mp4" in url else "mp3"
+        cmd = [YTDLP, "--no-playlist", "-f", "bestaudio[ext=m4a]/bestaudio/best", "-g", source_url(tid)]
+        lines = subprocess.check_output(cmd, text=True, timeout=60).strip().splitlines()
+        if not lines:
+            return None
+        url = lines[0]
+        codec = "aac" if ("m4a" in url or "mp4" in url) else "mp3"
         return {"url": url, "format": codec, "codec": codec, "quality": "HIGH", "manifest": "none"}
 
-    t = sc(f"{API}/tracks/{track_id}")
-    options = usable(t) if not only_free or free(t) else []
-    if not options:
+    t = sc_get(f"{API}/tracks/{tid}")
+    if t.get("policy") in ("SNIP", "BLOCK"):
         return None
-    pick = next((x for x in options if x["format"]["protocol"] == "progressive"), options[0])
-    link = sc(pick["url"], track_authorization=t.get("track_authorization", ""))["url"]
+    opts = [x for x in (t.get("media") or {}).get("transcodings", [])
+            if not x.get("snipped") and x["format"]["protocol"] in ("progressive", "hls")]
+    if only_free and not is_free_dl(t):
+        opts = []
+    if not opts:
+        return None
+
+    pick = next((x for x in opts if x["format"]["protocol"] == "progressive"), opts[0])
+    link = sc_get(pick["url"], track_authorization=t.get("track_authorization", ""))["url"]
     mime = pick["format"].get("mime_type", "")
     codec = "mp3" if "mpeg" in mime else "opus" if "opus" in mime else "aac"
     hls = pick["format"]["protocol"] == "hls"
-    if hls and codec == "aac" or not hls:
-        links[track_id] = (time.time() + 300, link)
-        link = f"{BASE}/{KEY}/audio/{quote(track_id, safe='')}"
+    if (hls and codec == "aac") or not hls:
+        links[tid] = (time.time() + 300, link)
+        link = f"{BASE}/{KEY}/audio/{tid}"
     return {"url": link, "format": codec, "codec": codec, "quality": "HIGH",
             "manifest": "hls" if "/audio/" not in link else "none"}
 
 
-def buffered(track_id, playlist):
-    """HLS-Häppchen kurzzeitig zu einer spulbaren M4A zusammensetzen."""
-    path = os.path.join(CACHE, track_id + ".m4a")
-    with lock:
-        if not os.path.exists(path):
-            ff = ffmpeg_path()
-            if not ff:
-                raise RuntimeError("Kein ffmpeg verfügbar")
-            subprocess.run([ff, "-y", "-loglevel", "error",
-                            "-i", playlist, "-vn", "-c", "copy", "-movflags", "+faststart",
-                            "-f", "mp4", path + ".part"], check=True, timeout=60)
-            os.replace(path + ".part", path)
-            old = sorted((os.path.join(CACHE, f) for f in os.listdir(CACHE)), key=os.path.getmtime)
-            for f in old[:-3]:
-                os.remove(f)
+def make_m4a(tid, playlist):
+    path = os.path.join(CACHE, tid + ".m4a")
+    with hls_lock:
+        if os.path.exists(path):
+            return path
+        ff = find_ffmpeg()
+        if not ff:
+            raise RuntimeError("ffmpeg fehlt")
+        tmp = path + ".part"
+        subprocess.run([ff, "-y", "-loglevel", "error", "-i", playlist, "-vn", "-c", "copy",
+                        "-movflags", "+faststart", "-f", "mp4", tmp], check=True, timeout=60)
+        os.replace(tmp, path)
+        files = sorted((os.path.join(CACHE, f) for f in os.listdir(CACHE)), key=os.path.getmtime)
+        for old in files[:-3]:
+            os.remove(old)
     return path
 
 
-def valid_track_id(tid):
+def valid_id(tid):
     return tid.isdigit() or bool(re.fullmatch(r"yt_[A-Za-z0-9_-]{6,20}", tid))
 
 
-def route(path):
-    url = urlsplit(path)
-    if url.path == "/health":
+def handle_json(path):
+    u = urlsplit(path)
+    if u.path == "/health":
         return 200, {"ok": True}
-    parts = url.path.strip("/").split("/")
-    if not KEY or parts[0] != KEY:
+    parts = u.path.strip("/").split("/")
+    if not KEY or not parts or parts[0] != KEY:
         return 404, {"error": "not found"}
+
     rest = parts[1:]
     dl = rest[:1] == ["dl"]
     if dl:
         rest = rest[1:]
+
     if rest == ["manifest.json"]:
         return 200, {
             "id": "local.soundcloud.free" if dl else "local.soundcloud.ytm.addon",
@@ -312,42 +276,34 @@ def route(path):
             "contentType": "music",
             "allowDownloads": 1,
         }
+
     if rest == ["search"]:
-        q = parse_qs(url.query).get("q", [""])[0].strip()
-        sc_tracks = []
+        q = parse_qs(u.query).get("q", [""])[0].strip()
+        sc_list = []
         if q:
-            found = sc(f"{API}/search/tracks", q=q, limit=25)["collection"]
-            found = [t for t in found if usable(t) and (not dl or free(t))]
-            sc_tracks = [to_track(t, dl=dl) for t in found]
-        yt_tracks = [] if dl else search_ytm(q, dl=dl, limit=15)
+            raw = sc_get(f"{API}/search/tracks", q=q, limit=25).get("collection") or []
+            sc_list = [sc_track(t, dl=dl) for t in raw if is_full_stream(t) and (not dl or is_free_dl(t))]
+        yt_list = [] if dl else ytm_search(q, dl=dl, limit=15)
+
+        # grob abwechselnd mischen, damit beide Quellen oben auftauchen
         mixed = []
-        for i in range(max(len(sc_tracks), len(yt_tracks))):
-            if i < len(sc_tracks):
-                mixed.append(sc_tracks[i])
-            if i < len(yt_tracks):
-                mixed.append(yt_tracks[i])
+        for i in range(max(len(sc_list), len(yt_list))):
+            if i < len(sc_list):
+                mixed.append(sc_list[i])
+            if i < len(yt_list):
+                mixed.append(yt_list[i])
         return 200, {"tracks": mixed, "albums": [], "artists": [], "playlists": []}
-    if len(rest) == 2 and rest[0] == "stream" and valid_track_id(rest[1]):
-        result = stream(rest[1], dl)
-        return (200, result) if result else (404, {"error": "kein voller Stream"})
+
+    if len(rest) == 2 and rest[0] == "stream" and valid_id(rest[1]):
+        res = get_stream(rest[1], only_free=dl)
+        return (200, res) if res else (404, {"error": "kein Stream"})
+
     return 404, {"error": "not found"}
 
 
-def parse_download_id(path):
-    parts = urlsplit(path).path.strip("/").split("/")
-    if not KEY or parts[:1] != [KEY]:
-        return None
-    rest = parts[1:]
-    if rest[:1] == ["dl"]:
-        rest = rest[1:]
-    if len(rest) == 2 and rest[0] == "download" and valid_track_id(rest[1]):
-        return rest[1]
-    return None
-
-
 class Handler(BaseHTTPRequestHandler):
-    def download(self, track_id):
-        path = fetch_download(track_id)
+    def send_download(self, tid):
+        path = run_ytdlp_mp3(tid)
         name = os.path.basename(path)
         size = os.path.getsize(path)
         self.send_response(200)
@@ -363,26 +319,28 @@ class Handler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
-    def audio(self, track_id):
-        """MP3 weiterreichen, inklusive Range-Anfragen zum Spulen."""
-        if links.get(track_id, (0, ""))[0] < time.time():
-            stream(track_id)
-        if ".m3u8" in links[track_id][1]:
-            return self.send_file(buffered(track_id, links[track_id][1]))
-        headers = dict(UA)
+    def send_audio(self, tid):
+        if links.get(tid, (0, ""))[0] < time.time():
+            get_stream(tid)
+        target = links[tid][1]
+        if ".m3u8" in target:
+            return self.send_range_file(make_m4a(tid, target), "audio/mp4")
+
+        hdrs = dict(UA)
         if self.headers.get("Range"):
-            headers["Range"] = self.headers["Range"]
-        req = Request(links[track_id][1], headers=headers, method=self.command)
+            hdrs["Range"] = self.headers["Range"]
         try:
-            upstream = urlopen(req, timeout=20)
+            upstream = urlopen(Request(target, headers=hdrs, method=self.command), timeout=20)
         except HTTPError as e:
             upstream = e
-            links.pop(track_id, None)
+            links.pop(tid, None)
+
         with upstream:
-            self.send_response(upstream.status if hasattr(upstream, "status") else upstream.code)
-            for name in ("Content-Type", "Content-Length", "Content-Range"):
-                if upstream.headers.get(name):
-                    self.send_header(name, upstream.headers[name])
+            code = upstream.status if hasattr(upstream, "status") else upstream.code
+            self.send_response(code)
+            for h in ("Content-Type", "Content-Length", "Content-Range"):
+                if upstream.headers.get(h):
+                    self.send_header(h, upstream.headers[h])
             self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
             if self.command == "GET":
@@ -391,17 +349,15 @@ class Handler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
-    def send_file(self, path):
+    def send_range_file(self, path, mime):
         with open(path, "rb") as f:
             size = os.fstat(f.fileno()).st_size
             start, end, status = 0, size - 1, 200
             m = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range", ""))
             if m and any(m.groups()):
                 a, b = m.groups()
-                if a:
-                    start, end = int(a), min(int(b), end) if b else end
-                else:
-                    start = max(size - int(b), 0)
+                start = int(a) if a else max(size - int(b), 0)
+                end = min(int(b), size - 1) if (a and b) else size - 1
                 status = 206
             if start > end:
                 self.send_response(416)
@@ -409,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 return self.end_headers()
             self.send_response(status)
-            self.send_header("Content-Type", "audio/mp4")
+            self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(end - start + 1))
             self.send_header("Accept-Ranges", "bytes")
             if status == 206:
@@ -419,7 +375,10 @@ class Handler(BaseHTTPRequestHandler):
                 f.seek(start)
                 left = end - start + 1
                 try:
-                    while left and (chunk := f.read(min(left, 65536))):
+                    while left:
+                        chunk = f.read(min(left, 65536))
+                        if not chunk:
+                            break
                         self.wfile.write(chunk)
                         left -= len(chunk)
                 except (BrokenPipeError, ConnectionResetError):
@@ -433,30 +392,38 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parts = urlsplit(self.path).path.strip("/").split("/")
-        if KEY and len(parts) == 3 and parts[:2] == [KEY, "audio"] and valid_track_id(parts[2]):
+        if KEY and len(parts) == 3 and parts[:2] == [KEY, "audio"] and valid_id(parts[2]):
             try:
-                self.audio(parts[2])
+                self.send_audio(parts[2])
             except Exception as e:
-                print("Fehler:", e, flush=True)
+                print("audio err:", e, flush=True)
                 self.send_error(502)
             return
 
-        dl_id = parse_download_id(self.path)
-        if dl_id:
+        if KEY and len(parts) == 3 and parts[:2] == [KEY, "download"] and valid_id(parts[2]):
             try:
-                self.download(dl_id)
+                self.send_download(parts[2])
             except Exception as e:
-                print("Fehler: Download:", e, flush=True)
+                print("dl err:", e, flush=True)
+                self.send_error(502)
+            return
+
+        if KEY and len(parts) == 4 and parts[:3] == [KEY, "dl", "download"] and valid_id(parts[3]):
+            try:
+                self.send_download(parts[3])
+            except Exception as e:
+                print("dl err:", e, flush=True)
                 self.send_error(502)
             return
 
         try:
-            status, data = route(self.path)
+            code, payload = handle_json(self.path)
         except Exception as e:
-            print("Fehler:", e, flush=True)
-            status, data = 502, {"error": str(e)}
-        body = json.dumps(data).encode()
-        self.send_response(status)
+            print("route err:", e, flush=True)
+            code, payload = 502, {"error": str(e)}
+
+        body = json.dumps(payload).encode()
+        self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -469,4 +436,5 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), Handler).serve_forever()
+    port = int(os.environ.get("PORT", 10000))
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

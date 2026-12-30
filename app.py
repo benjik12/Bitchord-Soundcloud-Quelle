@@ -1,16 +1,21 @@
-"""SoundCloud-Quelle für BitChord (inoffiziell, nur privat). Ohne Zusatzpakete."""
+"""SoundCloud-Quelle für BitChord (inoffiziell, nur privat)."""
 import json, os, re, shutil, subprocess, tempfile, threading, time, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 API = "https://api-v2.soundcloud.com"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.0"}
 KEY = os.environ.get("ADDON_KEY", "")
+YTDLP_BIN = os.environ.get("YTDLP_BIN", "yt-dlp")
+DOWNLOAD_DIR = os.environ.get("DOWNLOAD_DIR", os.path.join(os.getcwd(), "downloads"))
 client_id = None
 BASE = os.environ.get("RENDER_EXTERNAL_URL", "")
 lock = threading.Lock()
+dl_lock = threading.Lock()
+dl_inflight = {}  # track_id -> Event
+dl_files = {}     # track_id -> absoluter Dateipfad
 CACHE = tempfile.mkdtemp()
 links = {}  # track_id -> (Ablaufzeit, MP3-Link)
 
@@ -67,10 +72,12 @@ def info(t):
     return " · ".join(parts)
 
 
-def to_track(t):
+def to_track(t, dl=False):
     art = t.get("artwork_url")
+    tid = str(t["id"])
+    prefix = f"{BASE}/{KEY}/dl" if dl else f"{BASE}/{KEY}"
     return {
-        "id": str(t["id"]),
+        "id": tid,
         "title": t["title"],
         "artist": (t.get("publisher_metadata") or {}).get("artist")
                   or (t.get("user") or {}).get("username", "Unbekannt"),
@@ -79,6 +86,7 @@ def to_track(t):
         "artworkURL": art.replace("-large", "-t500x500") if art else None,
         "format": "mp3",
         "audioQuality": "HIGH",
+        "downloadUrl": f"{prefix}/download/{tid}" if BASE and KEY else None,
     }
 
 
@@ -104,15 +112,101 @@ def youtube_songs(q):
 
 
 def on_youtube(t, yt):
-    info = to_track(t)
-    title = info["title"]
-    need = words(title if " - " in title else f'{title} {info["artist"]}')
+    info_track = to_track(t)
+    title = info_track["title"]
+    need = words(title if " - " in title else f'{title} {info_track["artist"]}')
     return any(need <= w and need & VARIANTS == w & VARIANTS for w in yt)
 
 
 def free(t):
     """Künstler hat den Download selbst freigegeben."""
     return bool(t.get("downloadable") and t.get("has_downloads_left", True))
+
+
+def ffmpeg_bin():
+    if shutil.which("ffmpeg"):
+        return "ffmpeg"
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def track_source_url(track_id):
+    """Permalink oder Fallback-URL für yt-dlp ermitteln."""
+    try:
+        t = sc(f"{API}/tracks/{track_id}")
+        if t.get("permalink_url"):
+            return t["permalink_url"]
+    except Exception:
+        pass
+    return f"https://soundcloud.com/tracks/{track_id}"
+
+
+def download_with_ytdlp(track_id):
+    """Lädt Track/Quelle per yt-dlp als MP3 in DOWNLOAD_DIR und gibt den Pfad zurück."""
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    with dl_lock:
+        existing = dl_files.get(track_id)
+        if existing and os.path.exists(existing):
+            return existing
+        event = dl_inflight.get(track_id)
+        owner = event is None
+        if owner:
+            event = threading.Event()
+            dl_inflight[track_id] = event
+
+    if not owner:
+        event.wait(timeout=300)
+        path = dl_files.get(track_id)
+        if path and os.path.exists(path):
+            return path
+        raise RuntimeError("Paralleler Download fehlgeschlagen")
+
+    try:
+        url = track_source_url(track_id)
+        out_tmpl = os.path.join(DOWNLOAD_DIR, "%(title)s [%(id)s].%(ext)s")
+        cmd = [
+            YTDLP_BIN,
+            "--no-playlist",
+            "--no-progress",
+            "-x",
+            "--audio-format", "mp3",
+            "--audio-quality", "0",
+            "--add-metadata",
+            "-o", out_tmpl,
+        ]
+        ff = ffmpeg_bin()
+        if ff:
+            cmd += ["--ffmpeg-location", ff]
+        cmd.append(url)
+
+        subprocess.run(cmd, check=True, timeout=300)
+
+        # Passende MP3-Datei zur track_id finden
+        matches = [
+            os.path.join(DOWNLOAD_DIR, f)
+            for f in os.listdir(DOWNLOAD_DIR)
+            if f.endswith(".mp3") and f"[{track_id}].mp3" in f
+        ]
+        if not matches:
+            matches = sorted(
+                (os.path.join(DOWNLOAD_DIR, f) for f in os.listdir(DOWNLOAD_DIR) if f.endswith(".mp3")),
+                key=os.path.getmtime,
+                reverse=True,
+            )
+        if not matches:
+            raise RuntimeError("yt-dlp hat keine MP3-Datei erzeugt")
+
+        chosen = matches[0]
+        with dl_lock:
+            dl_files[track_id] = chosen
+        return chosen
+    finally:
+        with dl_lock:
+            dl_inflight.pop(track_id, None)
+            event.set()
 
 
 def stream(track_id, only_free=False):
@@ -126,7 +220,6 @@ def stream(track_id, only_free=False):
     codec = "mp3" if "mpeg" in mime else "opus" if "opus" in mime else "aac"
     hls = pick["format"]["protocol"] == "hls"
     if hls and codec == "aac" or not hls:
-        # über unseren Server leiten, damit Vor- und Zurückspulen sauber geht
         links[track_id] = (time.time() + 300, link)
         link = f"{BASE}/{KEY}/audio/{track_id}"
     return {"url": link, "format": codec, "codec": codec, "quality": "HIGH",
@@ -138,13 +231,15 @@ def buffered(track_id, playlist):
     path = os.path.join(CACHE, track_id + ".m4a")
     with lock:
         if not os.path.exists(path):
-            import imageio_ffmpeg
-            subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
+            ff = ffmpeg_bin()
+            if not ff:
+                raise RuntimeError("Kein ffmpeg verfügbar")
+            subprocess.run([ff, "-y", "-loglevel", "error",
                             "-i", playlist, "-vn", "-c", "copy", "-movflags", "+faststart",
                             "-f", "mp4", path + ".part"], check=True, timeout=60)
             os.replace(path + ".part", path)
             old = sorted((os.path.join(CACHE, f) for f in os.listdir(CACHE)), key=os.path.getmtime)
-            for f in old[:-3]:  # nur die letzten 3 Songs behalten
+            for f in old[:-3]:
                 os.remove(f)
     return path
 
@@ -157,14 +252,19 @@ def route(path):
     if not KEY or parts[0] != KEY:
         return 404, {"error": "not found"}
     rest = parts[1:]
-    dl = rest[:1] == ["dl"]  # zweite Quelle: nur freigegebene Songs, mit Download
+    dl = rest[:1] == ["dl"]
     if dl:
         rest = rest[1:]
     if rest == ["manifest.json"]:
-        return 200, {"id": "local.soundcloud.free" if dl else "local.soundcloud.addon",
-                     "name": "SoundCloud Downloads" if dl else "SoundCloud", "version": "1.0.0",
-                     "resources": ["search", "stream"], "types": ["track"],
-                     "contentType": "music", "allowDownloads": 1 if dl else 0}
+        return 200, {
+            "id": "local.soundcloud.free" if dl else "local.soundcloud.addon",
+            "name": "SoundCloud Downloads" if dl else "SoundCloud",
+            "version": "1.1.0",
+            "resources": ["search", "stream", "download"],
+            "types": ["track"],
+            "contentType": "music",
+            "allowDownloads": 1,
+        }
     if rest == ["search"]:
         q = parse_qs(url.query).get("q", [""])[0].strip()
         found = sc(f"{API}/search/tracks", q=q, limit=30)["collection"] if q else []
@@ -173,10 +273,12 @@ def route(path):
             try:
                 yt = youtube_songs(q)
                 found = [t for t in found if not on_youtube(t, yt)]
-            except Exception as e:  # ohne YouTube lieber alles zeigen
+            except Exception as e:
                 print("Fehler: YouTube-Abgleich:", e, flush=True)
-        return 200, {"tracks": [to_track(t) for t in found],
-                     "albums": [], "artists": [], "playlists": []}
+        return 200, {
+            "tracks": [to_track(t, dl=dl) for t in found],
+            "albums": [], "artists": [], "playlists": [],
+        }
     if len(rest) == 2 and rest[0] == "stream" and rest[1].isdigit():
         result = stream(rest[1], dl)
         return (200, result) if result else (404, {"error": "kein voller Stream"})
@@ -184,6 +286,22 @@ def route(path):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def send_download(self, track_id):
+        path = download_with_ytdlp(track_id)
+        filename = os.path.basename(path)
+        size = os.path.getsize(path)
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Disposition", f'attachment; filename*=UTF-8\'\'{quote(filename)}')
+        self.end_headers()
+        if self.command == "GET":
+            with open(path, "rb") as f:
+                try:
+                    shutil.copyfileobj(f, self.wfile)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
     def audio(self, track_id):
         """MP3 weiterreichen, inklusive Range-Anfragen zum Spulen."""
         if links.get(track_id, (0, ""))[0] < time.time():
@@ -197,7 +315,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             upstream = urlopen(req, timeout=20)
         except HTTPError as e:
-            upstream = e  # z. B. 416 unverändert durchreichen
+            upstream = e
             links.pop(track_id, None)
         with upstream:
             self.send_response(upstream.status if hasattr(upstream, "status") else upstream.code)
@@ -210,7 +328,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     shutil.copyfileobj(upstream, self.wfile)
                 except (BrokenPipeError, ConnectionResetError):
-                    pass  # App hat beim Spulen die Verbindung gewechselt
+                    pass
 
     def send_file(self, path):
         with open(path, "rb") as f:
@@ -258,6 +376,20 @@ class Handler(BaseHTTPRequestHandler):
                 print("Fehler:", e, flush=True)
                 self.send_error(502)
             return
+        if KEY and len(parts) == 3 and parts[:2] == [KEY, "download"] and parts[2].isdigit():
+            try:
+                self.send_download(parts[2])
+            except Exception as e:
+                print("Fehler: Download:", e, flush=True)
+                self.send_error(502)
+            return
+        if KEY and len(parts) == 4 and parts[:3] == [KEY, "dl", "download"] and parts[3].isdigit():
+            try:
+                self.send_download(parts[3])
+            except Exception as e:
+                print("Fehler: Download:", e, flush=True)
+                self.send_error(502)
+            return
         try:
             status, data = route(self.path)
         except Exception as e:
@@ -273,7 +405,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def log_message(self, *args):
-        pass  # Pfad enthält den Key, deshalb nicht loggen
+        pass
 
 
 if __name__ == "__main__":
